@@ -13,7 +13,10 @@ import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.*;
 import org.bukkit.inventory.*;
-import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.inventory.meta.*;
+import org.bukkit.inventory.meta.trim.ArmorTrim;
+import org.bukkit.inventory.meta.trim.TrimMaterial;
+import org.bukkit.inventory.meta.trim.TrimPattern;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
@@ -27,17 +30,34 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
         implements Listener, CommandExecutor {
 
     private NamespacedKey heartKey;
+    private NamespacedKey compassKey;
+    private NamespacedKey trackerTargetKey;
 
     private final Set<UUID> krampusPlayers = ConcurrentHashMap.newKeySet();
+
     private final Map<UUID, Integer> hitCounts = new ConcurrentHashMap<>();
     private final Map<String, Long> cooldowns = new ConcurrentHashMap<>();
     private final Map<UUID, Long> lastSneak = new ConcurrentHashMap<>();
     private final Map<UUID, Long> chainedUntil = new ConcurrentHashMap<>();
     private final Map<UUID, Long> blizzardUntil = new ConcurrentHashMap<>();
 
+    // Auto-Crit tracking
+    private final Set<UUID> autoCritActive = ConcurrentHashMap.newKeySet();
+    private final Map<UUID, Integer> swingIds = new ConcurrentHashMap<>();
+    private final Map<UUID, Integer> hitSwingIds = new ConcurrentHashMap<>();
+
+    // Player tracker
+    private final Map<UUID, UUID> selectedTargets = new ConcurrentHashMap<>();
+    private final Set<UUID> offlineNotified = ConcurrentHashMap.newKeySet();
+
+    private static final String TRACKER_TITLE = ChatColor.DARK_RED + "Player Tracker";
+
     @Override
     public void onEnable() {
         heartKey = new NamespacedKey(this, "krampus_heart");
+        compassKey = new NamespacedKey(this, "player_tracker");
+        trackerTargetKey = new NamespacedKey(this, "tracker_target");
+
         saveDefaultConfig();
 
         for (String raw : getConfig().getStringList("krampus-players")) {
@@ -47,8 +67,15 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
         }
 
         Objects.requireNonNull(getCommand("krampusability")).setExecutor(this);
+        Objects.requireNonNull(getCommand("compass")).setExecutor(this);
+
         getServer().getPluginManager().registerEvents(this, this);
-        getServer().getScheduler().runTaskTimer(this, this::tickKrampusPlayers, 1L, 5L);
+
+        getServer().getScheduler().runTaskTimer(
+                this, this::tickKrampusPlayers, 1L, 5L);
+
+        getServer().getScheduler().runTaskTimer(
+                this, this::updateTrackers, 10L, 10L);
 
         getLogger().info("KrampusAbility enabled.");
     }
@@ -68,8 +95,13 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
         return krampusPlayers.contains(player.getUniqueId());
     }
 
+    // --------------------------------------------------
+    // KRAMPUS HEART
+    // --------------------------------------------------
+
     private boolean isHeart(ItemStack item) {
-        if (item == null || item.getType() == Material.AIR || !item.hasItemMeta()) return false;
+        if (item == null || item.getType() == Material.AIR
+                || !item.hasItemMeta()) return false;
 
         Byte marker = item.getItemMeta().getPersistentDataContainer()
                 .get(heartKey, PersistentDataType.BYTE);
@@ -81,8 +113,8 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
         ItemStack item = new ItemStack(Material.NETHER_STAR);
         ItemMeta meta = item.getItemMeta();
 
-        meta.setDisplayName(ChatColor.DARK_RED + "☠ " +
-                ChatColor.RED + "Krampus's Heart");
+        meta.setDisplayName(ChatColor.DARK_RED + "☠ "
+                + ChatColor.RED + "Krampus's Heart");
 
         meta.setLore(List.of(
                 ChatColor.DARK_GRAY + "The heart of the Lord of Eternal Winter.",
@@ -91,8 +123,8 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
                 ChatColor.DARK_RED + "✦ PASSIVE ABILITIES",
                 ChatColor.RED + "Blood Frost " + ChatColor.GRAY + "— On hit",
                 ChatColor.DARK_GRAY + "Bonus damage, Slowness III and Frostbite.",
-                ChatColor.RED + "Cursed Soul " + ChatColor.GRAY + "— Every 3 / 6 hits",
-                ChatColor.DARK_GRAY + "Strength I every 3 hits; heals 2 hearts every 6.",
+                ChatColor.RED + "Auto-Crit " + ChatColor.GRAY + "— Passive",
+                ChatColor.DARK_GRAY + "Critical hits continue until you miss a swing.",
                 "",
                 ChatColor.DARK_RED + "✦ ACTIVE ABILITIES",
                 ChatColor.RED + "Nightmare " + ChatColor.GRAY + "— Right-click",
@@ -106,14 +138,16 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
                 "",
                 ChatColor.AQUA + "❄ PERMANENT GIFTS",
                 ChatColor.GRAY + "Permanent Speed II.",
-                ChatColor.GRAY + "Invisibility, red glow and cursed winter aura.",
-                ChatColor.GRAY + "Red eye particles.",
+                ChatColor.GRAY + "Invisibility and cursed winter aura.",
+                ChatColor.GRAY + "Bright red eye particles.",
+                ChatColor.GRAY + "Krampus Netherite armor trims.",
                 "",
                 ChatColor.DARK_RED + "THE CURSE OF ETERNAL WINTER BEGINS."
         ));
 
         meta.getPersistentDataContainer().set(
                 heartKey, PersistentDataType.BYTE, (byte) 1);
+
         meta.setUnbreakable(true);
         item.setItemMeta(meta);
 
@@ -132,27 +166,70 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
         player.getInventory().addItem(createHeart());
     }
 
+    // --------------------------------------------------
+    // KRAMPUS ARMOR TRIMS
+    // --------------------------------------------------
+
+    private void applyKrampusTrim(ItemStack item, TrimPattern pattern) {
+        if (item == null || item.getType() == Material.AIR) return;
+        if (!item.getType().name().startsWith("NETHERITE_")) return;
+
+        if (!(item.getItemMeta() instanceof ArmorMeta meta)) return;
+
+        meta.setTrim(new ArmorTrim(TrimMaterial.REDSTONE, pattern));
+        item.setItemMeta(meta);
+    }
+
+    private void applyKrampusArmor(Player player) {
+        PlayerInventory inv = player.getInventory();
+
+        ItemStack[] armor = inv.getArmorContents();
+
+        // Armor order: boots, leggings, chestplate, helmet
+        applyKrampusTrim(armor[0], TrimPattern.SPIRE);
+        applyKrampusTrim(armor[1], TrimPattern.SNOUT);
+        applyKrampusTrim(armor[2], TrimPattern.RIB);
+        applyKrampusTrim(armor[3], TrimPattern.SILENCE);
+
+        inv.setArmorContents(armor);
+    }
+
+    // --------------------------------------------------
+    // PERMANENT EFFECTS
+    // --------------------------------------------------
+
     private void applyPermanentEffects(Player player) {
         if (!isKrampus(player)) return;
 
         player.addPotionEffect(new PotionEffect(
-                PotionEffectType.SPEED, Integer.MAX_VALUE, 1, true, false, false));
+                PotionEffectType.SPEED,
+                Integer.MAX_VALUE, 1, true, false, false));
 
         player.addPotionEffect(new PotionEffect(
-                PotionEffectType.INVISIBILITY, Integer.MAX_VALUE, 0, true, false, false));
+                PotionEffectType.INVISIBILITY,
+                Integer.MAX_VALUE, 0, true, false, false));
 
         player.setGlowing(true);
 
         Scoreboard board = Bukkit.getScoreboardManager().getMainScoreboard();
-        String teamName = "kramp" + player.getUniqueId().toString().substring(0, 10);
+
+        String teamName = "kramp"
+                + player.getUniqueId().toString().substring(0, 10);
+
         Team team = board.getTeam(teamName);
 
-        if (team == null) team = board.registerNewTeam(teamName);
+        if (team == null) {
+            team = board.registerNewTeam(teamName);
+        }
 
         team.setColor(ChatColor.RED);
-        team.setOption(Team.Option.NAME_TAG_VISIBILITY, Team.OptionStatus.ALWAYS);
+        team.setOption(
+                Team.Option.NAME_TAG_VISIBILITY,
+                Team.OptionStatus.ALWAYS);
 
-        if (!team.hasEntry(player.getName())) team.addEntry(player.getName());
+        if (!team.hasEntry(player.getName())) {
+            team.addEntry(player.getName());
+        }
     }
 
     private void clearKrampusEffects(Player player) {
@@ -161,17 +238,25 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
         player.setGlowing(false);
 
         Scoreboard board = Bukkit.getScoreboardManager().getMainScoreboard();
-        String teamName = "kramp" + player.getUniqueId().toString().substring(0, 10);
+
+        String teamName = "kramp"
+                + player.getUniqueId().toString().substring(0, 10);
+
         Team team = board.getTeam(teamName);
 
         if (team != null) team.unregister();
     }
+
+    // --------------------------------------------------
+    // PARTICLES AND KRAMPUS TICK
+    // --------------------------------------------------
 
     private void tickKrampusPlayers() {
         long now = System.currentTimeMillis();
 
         for (UUID uuid : new HashSet<>(krampusPlayers)) {
             Player player = Bukkit.getPlayer(uuid);
+
             if (player == null || !player.isOnline()) continue;
 
             ensureHeart(player);
@@ -180,33 +265,45 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
             Location loc = player.getLocation();
             World world = player.getWorld();
 
-            world.spawnParticle(Particle.SOUL, loc.clone().add(0, 0.9, 0),
+            world.spawnParticle(
+                    Particle.SOUL,
+                    loc.clone().add(0, 0.9, 0),
                     2, 0.35, 0.45, 0.35, 0.005);
 
-            world.spawnParticle(Particle.SOUL_FIRE_FLAME, loc.clone().add(0, 0.9, 0),
+            world.spawnParticle(
+                    Particle.SOUL_FIRE_FLAME,
+                    loc.clone().add(0, 0.9, 0),
                     2, 0.3, 0.45, 0.3, 0.002);
 
-            world.spawnParticle(Particle.SNOWFLAKE, loc.clone().add(0, 0.9, 0),
+            world.spawnParticle(
+                    Particle.SNOWFLAKE,
+                    loc.clone().add(0, 0.9, 0),
                     2, 0.35, 0.5, 0.35, 0.005);
 
+            // Brighter red eye particles, including while standing still.
             Location eye = player.getEyeLocation();
-            Vector right = eye.getDirection().clone()
+            Vector direction = eye.getDirection().normalize();
+
+            Vector right = direction.clone()
                     .crossProduct(new Vector(0, 1, 0))
-                    .normalize().multiply(0.13);
+                    .normalize()
+                    .multiply(0.11);
 
-            Location leftEye = eye.clone().add(right)
-                    .add(eye.getDirection().clone().multiply(0.12));
+            Location eyeCenter = eye.clone().add(direction.clone().multiply(0.16));
 
-            Location rightEye = eye.clone().subtract(right)
-                    .add(eye.getDirection().clone().multiply(0.12));
+            Location leftEye = eyeCenter.clone().add(right);
+            Location rightEye = eyeCenter.clone().subtract(right);
 
-            Particle.DustOptions red = new Particle.DustOptions(Color.RED, 1.5f);
+            Particle.DustOptions red =
+                    new Particle.DustOptions(Color.fromRGB(255, 0, 0), 2.5f);
 
-            world.spawnParticle(Particle.DUST, leftEye, 2,
-                    0.015, 0.015, 0.015, red);
+            world.spawnParticle(
+                    Particle.DUST, leftEye, 5,
+                    0.01, 0.01, 0.01, red);
 
-            world.spawnParticle(Particle.DUST, rightEye, 2,
-                    0.015, 0.015, 0.015, red);
+            world.spawnParticle(
+                    Particle.DUST, rightEye, 5,
+                    0.01, 0.01, 0.01, red);
 
             if (chainedUntil.getOrDefault(uuid, 0L) > now) {
                 player.setVelocity(new Vector(0, 0, 0));
@@ -216,9 +313,12 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
             }
 
             if (blizzardUntil.getOrDefault(uuid, 0L) > now) {
-                world.spawnParticle(Particle.SNOWFLAKE, loc,
+                world.spawnParticle(
+                        Particle.SNOWFLAKE, loc,
                         45, 12, 4, 12, 0.03);
-                world.spawnParticle(Particle.CLOUD, loc,
+
+                world.spawnParticle(
+                        Particle.CLOUD, loc,
                         15, 10, 2, 10, 0.01);
             } else {
                 blizzardUntil.remove(uuid);
@@ -226,14 +326,19 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
         }
     }
 
+    // --------------------------------------------------
+    // COOLDOWNS
+    // --------------------------------------------------
+
     private boolean onCooldown(Player player, String ability, int seconds) {
         String key = player.getUniqueId() + ":" + ability;
+
         long now = System.currentTimeMillis();
         long end = cooldowns.getOrDefault(key, 0L);
 
         if (end > now) {
-            player.sendActionBar(ChatColor.RED + ability +
-                    " cooldown: " + ((end - now + 999) / 1000) + "s");
+            player.sendActionBar(ChatColor.RED + ability
+                    + " cooldown: " + ((end - now + 999) / 1000) + "s");
             return true;
         }
 
@@ -241,37 +346,69 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
         return false;
     }
 
+    // --------------------------------------------------
+    // AWAKENING
+    // --------------------------------------------------
+
     private void awaken(Player player) {
         Bukkit.broadcastMessage("");
-        Bukkit.broadcastMessage(ChatColor.AQUA + "❄ " +
-                ChatColor.BOLD + ChatColor.RED +
-                "THE CURSE OF ETERNAL WINTER BEGINS");
-        Bukkit.broadcastMessage(ChatColor.DARK_RED + "KRAMPUS HAS AWAKENED.");
+        Bukkit.broadcastMessage(ChatColor.AQUA + "❄ "
+                + ChatColor.BOLD + ChatColor.RED
+                + "THE CURSE OF ETERNAL WINTER BEGINS");
+
+        Bukkit.broadcastMessage(
+                ChatColor.DARK_RED + "KRAMPUS HAS AWAKENED.");
+
         Bukkit.broadcastMessage("");
 
         Location loc = player.getLocation();
         World world = player.getWorld();
 
-        world.playSound(loc, Sound.ENTITY_WITHER_SPAWN, 1.5f, 0.65f);
-        world.playSound(loc, Sound.BLOCK_RESPAWN_ANCHOR_CHARGE, 1.5f, 0.7f);
-        world.spawnParticle(Particle.SOUL_FIRE_FLAME, loc, 180, 1.5, 1.8, 1.5, 0.12);
-        world.spawnParticle(Particle.SOUL, loc, 150, 1.7, 1.8, 1.7, 0.08);
-        world.spawnParticle(Particle.SNOWFLAKE, loc, 220, 2.2, 2.0, 2.2, 0.08);
-        world.spawnParticle(Particle.LARGE_SMOKE, loc, 90, 1.4, 1.2, 1.4, 0.04);
+        world.playSound(
+                loc, Sound.ENTITY_WITHER_SPAWN, 1.5f, 0.65f);
+
+        world.playSound(
+                loc, Sound.BLOCK_RESPAWN_ANCHOR_CHARGE, 1.5f, 0.7f);
+
+        world.spawnParticle(
+                Particle.SOUL_FIRE_FLAME,
+                loc, 180, 1.5, 1.8, 1.5, 0.12);
+
+        world.spawnParticle(
+                Particle.SOUL,
+                loc, 150, 1.7, 1.8, 1.7, 0.08);
+
+        world.spawnParticle(
+                Particle.SNOWFLAKE,
+                loc, 220, 2.2, 2.0, 2.2, 0.08);
+
+        world.spawnParticle(
+                Particle.LARGE_SMOKE,
+                loc, 90, 1.4, 1.2, 1.4, 0.04);
 
         player.addPotionEffect(new PotionEffect(
-                PotionEffectType.LEVITATION, 50, 1, true, true, true));
+                PotionEffectType.LEVITATION,
+                50, 1, true, true, true));
 
-        player.sendTitle(ChatColor.DARK_RED + "☠ KRAMPUS",
-                ChatColor.AQUA + "The winter curse is yours.", 10, 60, 20);
+        player.sendTitle(
+                ChatColor.DARK_RED + "☠ KRAMPUS",
+                ChatColor.AQUA + "The winter curse is yours.",
+                10, 60, 20);
+
+        applyKrampusArmor(player);
 
         Bukkit.getScheduler().runTaskLater(this, () -> {
             if (player.isOnline() && isKrampus(player)) {
                 player.removePotionEffect(PotionEffectType.LEVITATION);
                 applyPermanentEffects(player);
+                applyKrampusArmor(player);
             }
         }, 55L);
     }
+
+    // --------------------------------------------------
+    // REMOVE KRAMPUS
+    // --------------------------------------------------
 
     private void removeKrampus(Player player, String message) {
         UUID uuid = player.getUniqueId();
@@ -281,12 +418,20 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
         lastSneak.remove(uuid);
         chainedUntil.remove(uuid);
         blizzardUntil.remove(uuid);
-        cooldowns.keySet().removeIf(key -> key.startsWith(uuid + ":"));
+
+        autoCritActive.remove(uuid);
+        swingIds.remove(uuid);
+        hitSwingIds.remove(uuid);
+
+        cooldowns.keySet().removeIf(
+                key -> key.startsWith(uuid + ":"));
 
         PlayerInventory inv = player.getInventory();
 
         for (int i = 0; i < inv.getSize(); i++) {
-            if (isHeart(inv.getItem(i))) inv.setItem(i, null);
+            if (isHeart(inv.getItem(i))) {
+                inv.setItem(i, null);
+            }
         }
 
         clearKrampusEffects(player);
@@ -295,77 +440,135 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
         player.sendMessage(ChatColor.RED + message);
 
         Location loc = player.getLocation();
-        loc.getWorld().playSound(loc, Sound.ENTITY_WITHER_DEATH, 1.5f, 0.7f);
-        loc.getWorld().spawnParticle(Particle.SOUL, loc, 100, 1, 1, 1, 0.08);
-        loc.getWorld().spawnParticle(Particle.SNOWFLAKE, loc, 120, 1, 1, 1, 0.08);
+
+        loc.getWorld().playSound(
+                loc, Sound.ENTITY_WITHER_DEATH, 1.5f, 0.7f);
+
+        loc.getWorld().spawnParticle(
+                Particle.SOUL, loc, 100, 1, 1, 1, 0.08);
+
+        loc.getWorld().spawnParticle(
+                Particle.SNOWFLAKE, loc, 120, 1, 1, 1, 0.08);
     }
 
-    @Override
-    public boolean onCommand(CommandSender sender, Command command,
-                             String label, String[] args) {
+    // --------------------------------------------------
+    // COMMANDS
+    // --------------------------------------------------
 
+    @Override
+    public boolean onCommand(
+            CommandSender sender,
+            Command command,
+            String label,
+            String[] args) {
+
+        // PLAYER TRACKER COMMAND
+        if (command.getName().equalsIgnoreCase("compass")) {
+
+            if (!sender.hasPermission("krampusability.admin")) {
+                sender.sendMessage(
+                        ChatColor.RED + "You don't have permission.");
+                return true;
+            }
+
+            if (args.length != 2
+                    || !args[0].equalsIgnoreCase("give")) {
+
+                sender.sendMessage(
+                        ChatColor.RED + "Usage: /compass give <player>");
+                return true;
+            }
+
+            Player target = Bukkit.getPlayerExact(args[1]);
+
+            if (target == null) {
+                sender.sendMessage(
+                        ChatColor.RED + "That player must be online.");
+                return true;
+            }
+
+            target.getInventory().addItem(createTrackerCompass());
+
+            sender.sendMessage(
+                    ChatColor.GREEN + "Gave a Player Tracker to "
+                            + target.getName() + ".");
+
+            return true;
+        }
+
+        // KRAMPUS COMMANDS
         if (args.length == 0) {
-            sender.sendMessage(ChatColor.RED +
-                    "Usage: /krampusability <give|remove|list|reload> [player]");
+            sender.sendMessage(ChatColor.RED
+                    + "Usage: /krampusability <give|remove|list|reload> [player]");
             return true;
         }
 
         if (!sender.hasPermission("krampusability.admin")) {
-            sender.sendMessage(ChatColor.RED + "You don't have permission.");
+            sender.sendMessage(
+                    ChatColor.RED + "You don't have permission.");
             return true;
         }
 
         switch (args[0].toLowerCase(Locale.ROOT)) {
+
             case "give" -> {
                 if (args.length < 2) {
-                    sender.sendMessage(ChatColor.RED +
-                            "Usage: /krampusability give <player>");
+                    sender.sendMessage(
+                            ChatColor.RED + "Usage: /krampusability give <player>");
                     return true;
                 }
 
                 Player target = Bukkit.getPlayerExact(args[1]);
 
                 if (target == null) {
-                    sender.sendMessage(ChatColor.RED + "That player must be online.");
+                    sender.sendMessage(
+                            ChatColor.RED + "That player must be online.");
                     return true;
                 }
 
                 if (!krampusPlayers.add(target.getUniqueId())) {
-                    sender.sendMessage(ChatColor.YELLOW +
-                            target.getName() + " already has Krampus's power.");
+                    sender.sendMessage(ChatColor.YELLOW
+                            + target.getName()
+                            + " already has Krampus's power.");
                     return true;
                 }
 
                 savePlayers();
                 target.getInventory().addItem(createHeart());
+
                 awaken(target);
 
-                sender.sendMessage(ChatColor.GREEN +
-                        "Granted Krampus's Heart to " + target.getName() + ".");
+                sender.sendMessage(ChatColor.GREEN
+                        + "Granted Krampus's Heart to "
+                        + target.getName() + ".");
             }
 
             case "remove" -> {
                 if (args.length < 2) {
-                    sender.sendMessage(ChatColor.RED +
-                            "Usage: /krampusability remove <player>");
+                    sender.sendMessage(
+                            ChatColor.RED + "Usage: /krampusability remove <player>");
                     return true;
                 }
 
                 Player target = Bukkit.getPlayerExact(args[1]);
 
                 if (target == null) {
-                    sender.sendMessage(ChatColor.RED +
-                            "That player must be online.");
+                    sender.sendMessage(
+                            ChatColor.RED + "That player must be online.");
                     return true;
                 }
 
-                removeKrampus(target, "An admin removed your Krampus powers.");
-                sender.sendMessage(ChatColor.GREEN +
-                        "Removed Krampus's power from " + target.getName() + ".");
+                removeKrampus(
+                        target, "An admin removed your Krampus powers.");
+
+                sender.sendMessage(ChatColor.GREEN
+                        + "Removed Krampus's power from "
+                        + target.getName() + ".");
             }
 
             case "list" -> {
-                sender.sendMessage(ChatColor.DARK_RED + "Krampus holders:");
+                sender.sendMessage(
+                        ChatColor.DARK_RED + "Krampus holders:");
 
                 if (krampusPlayers.isEmpty()) {
                     sender.sendMessage(ChatColor.GRAY + "None");
@@ -373,23 +576,233 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
 
                 for (UUID uuid : krampusPlayers) {
                     OfflinePlayer offline = Bukkit.getOfflinePlayer(uuid);
-                    sender.sendMessage(ChatColor.RED + "- " +
-                            (offline.getName() == null ? uuid : offline.getName()));
+
+                    sender.sendMessage(ChatColor.RED + "- "
+                            + (offline.getName() == null
+                            ? uuid : offline.getName()));
                 }
             }
 
             case "reload" -> {
                 reloadConfig();
-                sender.sendMessage(ChatColor.GREEN +
-                        "KrampusAbility configuration reloaded.");
+
+                sender.sendMessage(
+                        ChatColor.GREEN
+                                + "KrampusAbility configuration reloaded.");
             }
 
-            default -> sender.sendMessage(ChatColor.RED +
-                    "Usage: /krampusability <give|remove|list|reload> [player]");
+            default -> sender.sendMessage(ChatColor.RED
+                    + "Usage: /krampusability <give|remove|list|reload> [player]");
         }
 
         return true;
     }
+
+    // --------------------------------------------------
+    // PLAYER TRACKER COMPASS
+    // --------------------------------------------------
+
+    private ItemStack createTrackerCompass() {
+        ItemStack item = new ItemStack(Material.COMPASS);
+        ItemMeta meta = item.getItemMeta();
+
+        meta.setDisplayName(
+                ChatColor.DARK_RED + "Player Tracker");
+
+        meta.setLore(List.of(
+                ChatColor.GRAY + "Right-click to open the player list.",
+                ChatColor.RED + "Select a player's head to track them."
+        ));
+
+        meta.getPersistentDataContainer().set(
+                compassKey, PersistentDataType.BYTE, (byte) 1);
+
+        item.setItemMeta(meta);
+
+        return item;
+    }
+
+    private boolean isTrackerCompass(ItemStack item) {
+        if (item == null || item.getType() != Material.COMPASS
+                || !item.hasItemMeta()) return false;
+
+        Byte marker = item.getItemMeta()
+                .getPersistentDataContainer()
+                .get(compassKey, PersistentDataType.BYTE);
+
+        return marker != null && marker == (byte) 1;
+    }
+
+    private ItemStack findTrackerCompass(Player player) {
+        ItemStack main = player.getInventory().getItemInMainHand();
+
+        if (isTrackerCompass(main)) return main;
+
+        ItemStack off = player.getInventory().getItemInOffHand();
+
+        if (isTrackerCompass(off)) return off;
+
+        for (ItemStack item : player.getInventory().getStorageContents()) {
+            if (isTrackerCompass(item)) return item;
+        }
+
+        return null;
+    }
+
+    private void openTrackerMenu(Player player) {
+        TrackerMenuHolder holder = new TrackerMenuHolder();
+
+        Inventory menu = Bukkit.createInventory(
+                holder, 54, TRACKER_TITLE);
+
+        holder.inventory = menu;
+
+        int slot = 0;
+
+        for (Player online : Bukkit.getOnlinePlayers()) {
+            if (online.equals(player)) continue;
+            if (slot >= 45) break;
+
+            ItemStack head = new ItemStack(Material.PLAYER_HEAD);
+            SkullMeta meta = (SkullMeta) head.getItemMeta();
+
+            meta.setOwningPlayer(online);
+            meta.setDisplayName(
+                    ChatColor.RED + online.getName());
+
+            meta.setLore(List.of(
+                    ChatColor.GRAY + "Click to track this player.",
+                    ChatColor.DARK_GRAY + online.getUniqueId()
+                            .toString()
+            ));
+
+            meta.getPersistentDataContainer().set(
+                    trackerTargetKey,
+                    PersistentDataType.STRING,
+                    online.getUniqueId().toString());
+
+            head.setItemMeta(meta);
+            menu.setItem(slot++, head);
+        }
+
+        if (slot == 0) {
+            ItemStack empty = new ItemStack(Material.BARRIER);
+            ItemMeta meta = empty.getItemMeta();
+
+            meta.setDisplayName(
+                    ChatColor.RED + "No other players online");
+
+            empty.setItemMeta(meta);
+            menu.setItem(22, empty);
+        }
+
+        player.openInventory(menu);
+    }
+
+    private void selectTrackerTarget(Player player, UUID targetId) {
+        Player target = Bukkit.getPlayer(targetId);
+
+        if (target == null || !target.isOnline()) {
+            player.sendMessage(
+                    ChatColor.RED + "That player is no longer online.");
+            return;
+        }
+
+        ItemStack compass = findTrackerCompass(player);
+
+        if (compass == null) {
+            player.sendMessage(
+                    ChatColor.RED + "You need your Player Tracker compass.");
+            return;
+        }
+
+        ItemMeta meta = compass.getItemMeta();
+
+        meta.getPersistentDataContainer().set(
+                trackerTargetKey,
+                PersistentDataType.STRING,
+                targetId.toString());
+
+        meta.setDisplayName(
+                ChatColor.DARK_RED + "Tracking: "
+                        + ChatColor.RED + target.getName());
+
+        meta.setLore(List.of(
+                ChatColor.GRAY + "Currently tracking "
+                        + target.getName() + ".",
+                ChatColor.YELLOW + "Right-click to select another player."
+        ));
+
+        compass.setItemMeta(meta);
+
+        selectedTargets.put(player.getUniqueId(), targetId);
+        offlineNotified.remove(player.getUniqueId());
+
+        player.sendMessage(
+                ChatColor.GREEN + "Now tracking "
+                        + target.getName() + ".");
+    }
+
+    private void updateTrackers() {
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            ItemStack compass = findTrackerCompass(player);
+
+            if (compass == null) continue;
+
+            ItemMeta meta = compass.getItemMeta();
+
+            String rawTarget = meta.getPersistentDataContainer().get(
+                    trackerTargetKey, PersistentDataType.STRING);
+
+            if (rawTarget == null) continue;
+
+            UUID targetId;
+
+            try {
+                targetId = UUID.fromString(rawTarget);
+            } catch (IllegalArgumentException ignored) {
+                continue;
+            }
+
+            Player target = Bukkit.getPlayer(targetId);
+
+            if (target == null || !target.isOnline()) {
+                if (offlineNotified.add(player.getUniqueId())) {
+                    player.sendMessage(
+                            ChatColor.RED + "Your tracked player has left the server.");
+                }
+                continue;
+            }
+
+            offlineNotified.remove(player.getUniqueId());
+
+            if (!player.getWorld().equals(target.getWorld())) {
+                player.sendActionBar(
+                        ChatColor.RED + "Your target is in another world.");
+                continue;
+            }
+
+            if (!(meta instanceof CompassMeta compassMeta)) continue;
+
+            compassMeta.setLodestone(target.getLocation());
+            compassMeta.setLodestoneTracked(false);
+
+            compass.setItemMeta(compassMeta);
+        }
+    }
+
+    private static class TrackerMenuHolder implements InventoryHolder {
+        private Inventory inventory;
+
+        @Override
+        public Inventory getInventory() {
+            return inventory;
+        }
+    }
+
+    // --------------------------------------------------
+    // JOIN / RESPAWN / DEATH
+    // --------------------------------------------------
 
     @EventHandler
     public void onJoin(PlayerJoinEvent event) {
@@ -397,15 +810,18 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
 
         if (isKrampus(player)) {
             Bukkit.getScheduler().runTaskLater(this, () -> {
+                if (!player.isOnline() || !isKrampus(player)) return;
+
                 ensureHeart(player);
                 applyPermanentEffects(player);
+                applyKrampusArmor(player);
             }, 2L);
         }
     }
 
     @EventHandler
     public void onRespawn(PlayerRespawnEvent event) {
-        // Krampus powers are NOT restored after death.
+        // Krampus powers are not restored after death.
     }
 
     @EventHandler
@@ -415,29 +831,52 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
         if (!isKrampus(player)) return;
 
         event.getDrops().removeIf(this::isHeart);
-        removeKrampus(player, "You have lost the curse of Krampus forever.");
-        Bukkit.broadcastMessage(ChatColor.DARK_RED +
-                "☠ " + player.getName() + " HAS LOST THE CURSE OF KRAMPUS.");
+
+        removeKrampus(
+                player, "You have lost the curse of Krampus forever.");
+
+        Bukkit.broadcastMessage(ChatColor.DARK_RED
+                + "☠ " + player.getName()
+                + " HAS LOST THE CURSE OF KRAMPUS.");
     }
+
+    // --------------------------------------------------
+    // PLAYER INTERACTIONS
+    // --------------------------------------------------
 
     @EventHandler
     public void onInteract(PlayerInteractEvent event) {
         Player player = event.getPlayer();
 
+        // Player tracker compass
+        if (isTrackerCompass(event.getItem())) {
+            if (event.getAction() == Action.RIGHT_CLICK_AIR
+                    || event.getAction() == Action.RIGHT_CLICK_BLOCK) {
+
+                event.setCancelled(true);
+                openTrackerMenu(player);
+                return;
+            }
+        }
+
+        // Krampus Heart
         if (!isKrampus(player)) return;
         if (!isHeart(event.getItem())) return;
 
-        if (event.getAction() == Action.RIGHT_CLICK_AIR ||
-                event.getAction() == Action.RIGHT_CLICK_BLOCK) {
+        if (event.getAction() == Action.RIGHT_CLICK_AIR
+                || event.getAction() == Action.RIGHT_CLICK_BLOCK) {
 
             event.setCancelled(true);
 
-            if (player.isSneaking()) activateBlizzard(player);
-            else activateNightmare(player);
+            if (player.isSneaking()) {
+                activateBlizzard(player);
+            } else {
+                activateNightmare(player);
+            }
         }
 
-        if (event.getAction() == Action.LEFT_CLICK_AIR ||
-                event.getAction() == Action.LEFT_CLICK_BLOCK) {
+        if (event.getAction() == Action.LEFT_CLICK_AIR
+                || event.getAction() == Action.LEFT_CLICK_BLOCK) {
 
             if (player.isSneaking()) {
                 event.setCancelled(true);
@@ -446,20 +885,103 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
         }
     }
 
+    // --------------------------------------------------
+    // TRACKER GUI CLICK
+    // --------------------------------------------------
+
+    @EventHandler
+    public void onTrackerMenuClick(InventoryClickEvent event) {
+        if (!(event.getView().getTopInventory().getHolder()
+                instanceof TrackerMenuHolder)) return;
+
+        event.setCancelled(true);
+
+        if (!(event.getWhoClicked() instanceof Player player)) return;
+        if (event.getClickedInventory() != event.getView().getTopInventory()) return;
+
+        ItemStack clicked = event.getCurrentItem();
+
+        if (clicked == null || !clicked.hasItemMeta()) return;
+
+        String rawTarget = clicked.getItemMeta()
+                .getPersistentDataContainer()
+                .get(trackerTargetKey, PersistentDataType.STRING);
+
+        if (rawTarget == null) return;
+
+        try {
+            UUID targetId = UUID.fromString(rawTarget);
+            selectTrackerTarget(player, targetId);
+            player.closeInventory();
+        } catch (IllegalArgumentException ignored) {}
+    }
+
+    @EventHandler
+    public void onTrackerMenuDrag(InventoryDragEvent event) {
+        if (event.getView().getTopInventory().getHolder()
+                instanceof TrackerMenuHolder) {
+            event.setCancelled(true);
+        }
+    }
+
+    // --------------------------------------------------
+    // AUTO-CRIT
+    // --------------------------------------------------
+
+    @EventHandler
+    public void onArmSwing(PlayerAnimationEvent event) {
+        Player player = event.getPlayer();
+
+        if (!isKrampus(player)) return;
+        if (event.getAnimationType()
+                != PlayerAnimationType.ARM_SWING) return;
+
+        UUID uuid = player.getUniqueId();
+
+        int swingId = swingIds.merge(uuid, 1, Integer::sum);
+
+        // Wait one tick to see whether this swing successfully hit something.
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            if (!player.isOnline() || !isKrampus(player)) return;
+
+            int latestSwing = swingIds.getOrDefault(uuid, 0);
+            int latestHit = hitSwingIds.getOrDefault(uuid, -1);
+
+            if (latestSwing == swingId && latestHit != swingId) {
+                if (autoCritActive.remove(uuid)) {
+                    player.sendActionBar(
+                            ChatColor.RED + "Auto-Crit ended! You missed.");
+                }
+            }
+        }, 1L);
+    }
+
+    // --------------------------------------------------
+    // SNEAK ABILITY
+    // --------------------------------------------------
+
     @EventHandler
     public void onSneak(PlayerToggleSneakEvent event) {
         if (!event.isSneaking()) return;
 
         Player player = event.getPlayer();
+
         if (!isKrampus(player)) return;
 
         long now = System.currentTimeMillis();
-        long previous = lastSneak.getOrDefault(player.getUniqueId(), 0L);
+        long previous = lastSneak.getOrDefault(
+                player.getUniqueId(), 0L);
 
         lastSneak.put(player.getUniqueId(), now);
 
-        if (now - previous <= 450L) activateArrival(player);
+        if (now - previous <= 450L) {
+            activateArrival(player);
+        }
     }
+
+    // --------------------------------------------------
+    // DAMAGE / BLOOD FROST / AUTO-CRIT
+    // --------------------------------------------------
 
     @EventHandler
     public void onDamage(EntityDamageByEntityEvent event) {
@@ -467,46 +989,61 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
         if (!(event.getEntity() instanceof LivingEntity victim)) return;
         if (!isKrampus(attacker)) return;
 
+        UUID uuid = attacker.getUniqueId();
+
+        // Mark this swing as a successful hit.
+        hitSwingIds.put(uuid, swingIds.getOrDefault(uuid, 0));
+
+        // The first successful hit activates Auto-Crit.
+        // Later hits are critical until a swing misses.
+        if (!autoCritActive.contains(uuid)) {
+            autoCritActive.add(uuid);
+
+            attacker.sendActionBar(
+                    ChatColor.RED + "☠ AUTO-CRIT ACTIVATED!");
+        } else {
+            // Simulates critical-hit bonus damage.
+            event.setDamage(event.getDamage() * 1.5);
+
+            victim.getWorld().spawnParticle(
+                    Particle.CRIT,
+                    victim.getLocation().add(0, 1, 0),
+                    12, 0.3, 0.4, 0.3, 0.1);
+        }
+
+        // Blood Frost
         event.setDamage(event.getDamage() + 2.0);
 
         victim.addPotionEffect(new PotionEffect(
-                PotionEffectType.SLOWNESS, 100, 2, true, true, true));
+                PotionEffectType.SLOWNESS,
+                100, 2, true, true, true));
 
         victim.addPotionEffect(new PotionEffect(
-                PotionEffectType.MINING_FATIGUE, 100, 1, true, true, true));
+                PotionEffectType.MINING_FATIGUE,
+                100, 1, true, true, true));
 
-        victim.getWorld().spawnParticle(Particle.SNOWFLAKE,
+        victim.getWorld().spawnParticle(
+                Particle.SNOWFLAKE,
                 victim.getLocation().add(0, 1, 0),
                 35, 0.5, 0.8, 0.5, 0.03);
 
-        victim.getWorld().spawnParticle(Particle.SOUL_FIRE_FLAME,
+        victim.getWorld().spawnParticle(
+                Particle.SOUL_FIRE_FLAME,
                 victim.getLocation().add(0, 1, 0),
                 15, 0.4, 0.6, 0.4, 0.02);
 
-        int hits = hitCounts.merge(attacker.getUniqueId(), 1, Integer::sum);
-
-        if (hits % 3 == 0) {
-            attacker.addPotionEffect(new PotionEffect(
-                    PotionEffectType.STRENGTH, 120, 0, true, true, true));
-
-            attacker.sendActionBar(ChatColor.DARK_RED +
-                    "☠ Cursed Soul awakens! Strength I");
-        }
-
-        if (hits % 6 == 0) {
-            double max = Objects.requireNonNull(
-                    attacker.getAttribute(Attribute.MAX_HEALTH)).getValue();
-
-            attacker.setHealth(Math.min(max, attacker.getHealth() + 4.0));
-            attacker.sendActionBar(ChatColor.RED +
-                    "Cursed Soul restores 2 hearts!");
-        }
+        int hits = hitCounts.merge(uuid, 1, Integer::sum);
 
         if (hits % 5 == 0) {
             victim.addPotionEffect(new PotionEffect(
-                    PotionEffectType.SLOWNESS, 30, 9, true, true, true));
+                    PotionEffectType.SLOWNESS,
+                    30, 9, true, true, true));
         }
     }
+
+    // --------------------------------------------------
+    // NEARBY ENEMIES
+    // --------------------------------------------------
 
     private List<Player> nearbyEnemies(Player krampus, double radius) {
         return krampus.getNearbyEntities(radius, radius, radius).stream()
@@ -518,6 +1055,10 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
                 .toList();
     }
 
+    // --------------------------------------------------
+    // NIGHTMARE
+    // --------------------------------------------------
+
     private void activateNightmare(Player player) {
         if (onCooldown(player, "Nightmare", 30)) return;
 
@@ -525,65 +1066,93 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
 
         for (Player enemy : nearbyEnemies(player, 15)) {
             enemy.addPotionEffect(new PotionEffect(
-                    PotionEffectType.DARKNESS, 120, 0, true, true, true));
+                    PotionEffectType.DARKNESS,
+                    120, 0, true, true, true));
 
             enemy.addPotionEffect(new PotionEffect(
-                    PotionEffectType.SLOWNESS, 140, 1, true, true, true));
+                    PotionEffectType.SLOWNESS,
+                    140, 1, true, true, true));
 
-            enemy.getWorld().spawnParticle(Particle.LARGE_SMOKE,
+            enemy.getWorld().spawnParticle(
+                    Particle.LARGE_SMOKE,
                     enemy.getLocation().add(0, 1, 0),
                     35, 0.5, 0.8, 0.5, 0.03);
         }
 
         player.addPotionEffect(new PotionEffect(
-                PotionEffectType.STRENGTH, 160, 1, true, true, true));
+                PotionEffectType.STRENGTH,
+                160, 1, true, true, true));
 
         player.addPotionEffect(new PotionEffect(
-                PotionEffectType.SPEED, 160, 1, true, true, true));
+                PotionEffectType.SPEED,
+                160, 1, true, true, true));
 
-        loc.getWorld().playSound(loc, Sound.ENTITY_WARDEN_HEARTBEAT, 1.5f, 0.6f);
-        loc.getWorld().spawnParticle(Particle.SOUL_FIRE_FLAME,
+        loc.getWorld().playSound(
+                loc, Sound.ENTITY_WARDEN_HEARTBEAT, 1.5f, 0.6f);
+
+        loc.getWorld().spawnParticle(
+                Particle.SOUL_FIRE_FLAME,
                 loc, 120, 4, 2, 4, 0.08);
 
-        player.sendMessage(ChatColor.DARK_RED + "☠ THE NIGHTMARE BEGINS!");
+        player.sendMessage(
+                ChatColor.DARK_RED + "☠ THE NIGHTMARE BEGINS!");
     }
+
+    // --------------------------------------------------
+    // ETERNAL BLIZZARD
+    // --------------------------------------------------
 
     private void activateBlizzard(Player player) {
         if (onCooldown(player, "Eternal Blizzard", 90)) return;
 
         Location loc = player.getLocation();
 
-        blizzardUntil.put(player.getUniqueId(),
+        blizzardUntil.put(
+                player.getUniqueId(),
                 System.currentTimeMillis() + 15_000L);
 
         for (Player enemy : nearbyEnemies(player, 25)) {
             enemy.addPotionEffect(new PotionEffect(
-                    PotionEffectType.SLOWNESS, 300, 2, true, true, true));
+                    PotionEffectType.SLOWNESS,
+                    300, 2, true, true, true));
 
             enemy.addPotionEffect(new PotionEffect(
-                    PotionEffectType.WEAKNESS, 300, 1, true, true, true));
+                    PotionEffectType.WEAKNESS,
+                    300, 1, true, true, true));
         }
 
         player.addPotionEffect(new PotionEffect(
-                PotionEffectType.STRENGTH, 300, 1, true, true, true));
+                PotionEffectType.STRENGTH,
+                300, 1, true, true, true));
 
         player.addPotionEffect(new PotionEffect(
-                PotionEffectType.RESISTANCE, 300, 1, true, true, true));
+                PotionEffectType.RESISTANCE,
+                300, 1, true, true, true));
 
-        loc.getWorld().playSound(loc, Sound.WEATHER_RAIN, 2f, 0.5f);
-        loc.getWorld().playSound(loc, Sound.ENTITY_WITHER_AMBIENT, 1.5f, 0.7f);
+        loc.getWorld().playSound(
+                loc, Sound.WEATHER_RAIN, 2f, 0.5f);
 
-        loc.getWorld().spawnParticle(Particle.SNOWFLAKE,
+        loc.getWorld().playSound(
+                loc, Sound.ENTITY_WITHER_AMBIENT, 1.5f, 0.7f);
+
+        loc.getWorld().spawnParticle(
+                Particle.SNOWFLAKE,
                 loc, 500, 12, 5, 12, 0.08);
 
-        loc.getWorld().spawnParticle(Particle.CLOUD,
+        loc.getWorld().spawnParticle(
+                Particle.CLOUD,
                 loc, 180, 12, 3, 12, 0.03);
 
-        loc.getWorld().strikeLightningEffect(loc.clone().add(5, 0, 5));
+        loc.getWorld().strikeLightningEffect(
+                loc.clone().add(5, 0, 5));
 
-        player.sendMessage(ChatColor.AQUA +
-                "❄ THE ETERNAL BLIZZARD HAS BEGUN!");
+        player.sendMessage(
+                ChatColor.AQUA + "❄ THE ETERNAL BLIZZARD HAS BEGUN!");
     }
+
+    // --------------------------------------------------
+    // CHAINS OF PUNISHMENT
+    // --------------------------------------------------
 
     private void activateChains(Player player) {
         if (onCooldown(player, "Chains of Punishment", 40)) return;
@@ -591,16 +1160,20 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
         Player target = null;
 
         for (Entity entity : player.getNearbyEntities(15, 15, 15)) {
-            if (!(entity instanceof Player candidate) || candidate.equals(player)) continue;
+            if (!(entity instanceof Player candidate)
+                    || candidate.equals(player)) continue;
+
             if (!player.hasLineOfSight(candidate)) continue;
 
             if (candidate.getLocation().distanceSquared(
                     player.getLocation()) > 225) continue;
 
             Vector direction = candidate.getEyeLocation().toVector()
-                    .subtract(player.getEyeLocation().toVector()).normalize();
+                    .subtract(player.getEyeLocation().toVector())
+                    .normalize();
 
-            Vector facing = player.getEyeLocation().getDirection().normalize();
+            Vector facing = player.getEyeLocation()
+                    .getDirection().normalize();
 
             if (direction.dot(facing) > 0.96) {
                 target = candidate;
@@ -609,43 +1182,51 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
         }
 
         if (target == null) {
-            player.sendMessage(ChatColor.RED +
-                    "Look directly at a player within 15 blocks.");
+            player.sendMessage(ChatColor.RED
+                    + "Look directly at a player within 15 blocks.");
 
-            cooldowns.remove(player.getUniqueId() +
-                    ":Chains of Punishment");
+            cooldowns.remove(
+                    player.getUniqueId() + ":Chains of Punishment");
+
             return;
         }
 
         Player victim = target;
 
-        chainedUntil.put(victim.getUniqueId(),
+        chainedUntil.put(
+                victim.getUniqueId(),
                 System.currentTimeMillis() + 4_000L);
 
         victim.addPotionEffect(new PotionEffect(
-                PotionEffectType.SLOWNESS, 80, 9, true, true, true));
+                PotionEffectType.SLOWNESS,
+                80, 9, true, true, true));
 
         victim.addPotionEffect(new PotionEffect(
-                PotionEffectType.JUMP_BOOST, 80, 250, true, true, true));
+                PotionEffectType.JUMP_BOOST,
+                80, 250, true, true, true));
 
-        victim.getWorld().spawnParticle(Particle.BLOCK,
+        victim.getWorld().spawnParticle(
+                Particle.BLOCK,
                 victim.getLocation().add(0, 1, 0),
                 100, 0.6, 1, 0.6, 0.2,
                 Bukkit.createBlockData(Material.PACKED_ICE));
 
-        victim.getWorld().spawnParticle(Particle.SOUL,
+        victim.getWorld().spawnParticle(
+                Particle.SOUL,
                 victim.getLocation().add(0, 1, 0),
                 60, 0.5, 1, 0.5, 0.02);
 
         victim.getWorld().playSound(
-                victim.getLocation(), Sound.BLOCK_CHAIN_PLACE, 1.5f, 0.5f);
+                victim.getLocation(),
+                Sound.BLOCK_CHAIN_PLACE, 1.5f, 0.5f);
 
         player.addPotionEffect(new PotionEffect(
-                PotionEffectType.SPEED, 100, 1, true, true, true));
+                PotionEffectType.SPEED,
+                100, 1, true, true, true));
 
-        player.sendMessage(ChatColor.DARK_RED +
-                "⛓ YOUR CHAINS HAVE CLAIMED " +
-                victim.getName().toUpperCase(Locale.ROOT) + "!");
+        player.sendMessage(ChatColor.DARK_RED
+                + "⛓ YOUR CHAINS HAVE CLAIMED "
+                + victim.getName().toUpperCase(Locale.ROOT) + "!");
 
         victim.sendTitle(
                 ChatColor.DARK_RED + "⛓ SENTENCED",
@@ -653,11 +1234,17 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
                 5, 50, 10);
     }
 
+    // --------------------------------------------------
+    // KRAMPUS'S ARRIVAL
+    // --------------------------------------------------
+
     private void activateArrival(Player player) {
         if (onCooldown(player, "Krampus's Arrival", 20)) return;
 
         Location start = player.getLocation();
-        Vector direction = start.getDirection().setY(0).normalize();
+
+        Vector direction = start.getDirection()
+                .setY(0).normalize();
 
         if (direction.lengthSquared() == 0) {
             direction = new Vector(0, 0, 1);
@@ -672,7 +1259,8 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
             candidate.setY(start.getY());
 
             if (candidate.getBlock().isPassable()
-                    && candidate.clone().add(0, 1, 0).getBlock().isPassable()
+                    && candidate.clone().add(0, 1, 0)
+                    .getBlock().isPassable()
                     && candidate.clone().subtract(0, 1, 0)
                     .getBlock().getType().isSolid()) {
 
@@ -682,16 +1270,18 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
         }
 
         if (destination == null) {
-            player.sendMessage(ChatColor.RED +
-                    "There is no safe space to teleport forward.");
+            player.sendMessage(ChatColor.RED
+                    + "There is no safe space to teleport forward.");
 
-            cooldowns.remove(player.getUniqueId() +
-                    ":Krampus's Arrival");
+            cooldowns.remove(
+                    player.getUniqueId() + ":Krampus's Arrival");
+
             return;
         }
 
         start.getWorld().spawnParticle(
-                Particle.SOUL_FIRE_FLAME, start, 80, 0.7, 1, 0.7, 0.06);
+                Particle.SOUL_FIRE_FLAME,
+                start, 80, 0.7, 1, 0.7, 0.06);
 
         start.getWorld().playSound(
                 start, Sound.ENTITY_ENDERMAN_TELEPORT, 1.5f, 0.55f);
@@ -699,39 +1289,50 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
         player.teleport(destination);
 
         destination.getWorld().spawnParticle(
-                Particle.SOUL_FIRE_FLAME, destination, 100, 0.8, 1, 0.8, 0.07);
+                Particle.SOUL_FIRE_FLAME,
+                destination, 100, 0.8, 1, 0.8, 0.07);
 
         destination.getWorld().spawnParticle(
-                Particle.SNOWFLAKE, destination, 70, 0.8, 1, 0.8, 0.05);
+                Particle.SNOWFLAKE,
+                destination, 70, 0.8, 1, 0.8, 0.05);
 
         for (Player enemy : nearbyEnemies(player, 5)) {
             enemy.addPotionEffect(new PotionEffect(
-                    PotionEffectType.SLOWNESS, 60, 2, true, true, true));
+                    PotionEffectType.SLOWNESS,
+                    60, 2, true, true, true));
 
             enemy.damage(4.0, player);
         }
 
-        player.sendActionBar(ChatColor.RED +
-                "☠ KRAMPUS HAS ARRIVED.");
+        player.sendActionBar(
+                ChatColor.RED + "☠ KRAMPUS HAS ARRIVED.");
     }
+
+    // --------------------------------------------------
+    // ITEM PROTECTION
+    // --------------------------------------------------
 
     @EventHandler
     public void onDrop(PlayerDropItemEvent event) {
         if (isHeart(event.getItemDrop().getItemStack())) {
             event.setCancelled(true);
-            event.getPlayer().sendMessage(ChatColor.RED +
-                    "Krampus's Heart cannot be dropped.");
+
+            event.getPlayer().sendMessage(
+                    ChatColor.RED + "Krampus's Heart cannot be dropped.");
         }
     }
 
     @EventHandler
     public void onClick(InventoryClickEvent event) {
-        if (isHeart(event.getCurrentItem()) || isHeart(event.getCursor())) {
+        if (isHeart(event.getCurrentItem())
+                || isHeart(event.getCursor())) {
+
             Inventory clicked = event.getClickedInventory();
 
-            if (!(clicked instanceof PlayerInventory) ||
-                    (isHeart(event.getCursor()) &&
-                            clicked == event.getView().getTopInventory())) {
+            if (!(clicked instanceof PlayerInventory)
+                    || (isHeart(event.getCursor())
+                    && clicked == event.getView().getTopInventory())) {
+
                 event.setCancelled(true);
             }
         }
@@ -743,7 +1344,8 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
 
         int topSize = event.getView().getTopInventory().getSize();
 
-        if (event.getRawSlots().stream().anyMatch(slot -> slot < topSize)) {
+        if (event.getRawSlots().stream()
+                .anyMatch(slot -> slot < topSize)) {
             event.setCancelled(true);
         }
     }
