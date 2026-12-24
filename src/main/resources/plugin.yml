@@ -1,0 +1,14 @@
+name: KrampusAbility
+version: 1.0.0
+main: com.altarsmp.krampusability.KrampusAbilityPlugin
+api-version: '1.21.11'
+author: OpenAI
+commands:
+  krampusability:
+    description: Manage the Krampus divine artifact.
+    usage: /krampusability <give|remove|list|reload> [player]
+    permission: krampusability.admin
+permissions:
+  krampusability.admin:
+    description: Allows managing Krampus players.
+    default: op
