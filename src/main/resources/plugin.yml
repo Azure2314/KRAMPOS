@@ -4,6 +4,10 @@ main: com.altarsmp.krampusability.KrampusAbilityPlugin
 api-version: '1.21.11'
 author: OpenAI
 commands:
+  compass:
+    description: Gives a player a tracking compass.
+    usage: /compass give <player>
+    permission: krampusability.admin
   krampusability:
     description: Manage the Krampus divine artifact.
     usage: /krampusability <give|remove|list|reload> [player]
