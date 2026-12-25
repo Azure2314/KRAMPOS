@@ -752,7 +752,8 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
             ItemMeta meta = compass.getItemMeta();
 
             String rawTarget = meta.getPersistentDataContainer().get(
-                    trackerTargetKey, PersistentDataType.STRING);
+                    trackerTargetKey,
+                    PersistentDataType.STRING);
 
             if (rawTarget == null) continue;
 
@@ -844,27 +845,34 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
     // PLAYER INTERACTIONS
     // --------------------------------------------------
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
     public void onInteract(PlayerInteractEvent event) {
         Player player = event.getPlayer();
+        Action action = event.getAction();
 
-        // Player tracker compass
+        // PLAYER TRACKER COMPASS
         if (isTrackerCompass(event.getItem())) {
-            if (event.getAction() == Action.RIGHT_CLICK_AIR
-                    || event.getAction() == Action.RIGHT_CLICK_BLOCK) {
 
-                event.setCancelled(true);
+            // Cancel every interaction with this compass.
+            event.setCancelled(true);
+            event.setUseItemInHand(Event.Result.DENY);
+            event.setUseInteractedBlock(Event.Result.DENY);
+
+            // Only right-click opens the tracker menu.
+            if (action == Action.RIGHT_CLICK_AIR
+                    || action == Action.RIGHT_CLICK_BLOCK) {
                 openTrackerMenu(player);
-                return;
             }
+
+            return;
         }
 
-        // Krampus Heart
+        // KRAMPUS HEART
         if (!isKrampus(player)) return;
         if (!isHeart(event.getItem())) return;
 
-        if (event.getAction() == Action.RIGHT_CLICK_AIR
-                || event.getAction() == Action.RIGHT_CLICK_BLOCK) {
+        if (action == Action.RIGHT_CLICK_AIR
+                || action == Action.RIGHT_CLICK_BLOCK) {
 
             event.setCancelled(true);
 
@@ -875,8 +883,8 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
             }
         }
 
-        if (event.getAction() == Action.LEFT_CLICK_AIR
-                || event.getAction() == Action.LEFT_CLICK_BLOCK) {
+        if (action == Action.LEFT_CLICK_AIR
+                || action == Action.LEFT_CLICK_BLOCK) {
 
             if (player.isSneaking()) {
                 event.setCancelled(true);
