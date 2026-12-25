@@ -1,4 +1,3 @@
-
 package com.altarsmp.krampusability;
 
 import org.bukkit.*;
@@ -134,9 +133,10 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
                 ChatColor.RED + "Chains of Punishment " + ChatColor.GRAY + "— SHIFT + left-click",
                 ChatColor.DARK_GRAY + "Freeze a targeted player for 4 seconds.",
                 ChatColor.RED + "Krampus's Arrival " + ChatColor.GRAY + "— Double-tap SHIFT",
-                ChatColor.DARK_GRAY + "Teleport forward up to 12 blocks.",
+                ChatColor.DARK_GRAY + "Teleport to your crosshair up to 15 blocks.",
                 "",
                 ChatColor.AQUA + "❄ PERMANENT GIFTS",
+                ChatColor.GRAY + "Maximum health increased to 20 hearts (40 HP).",
                 ChatColor.GRAY + "Permanent Speed II.",
                 ChatColor.GRAY + "Invisibility and cursed winter aura.",
                 ChatColor.GRAY + "Bright red eye particles.",
@@ -201,6 +201,8 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
     private void applyPermanentEffects(Player player) {
         if (!isKrampus(player)) return;
 
+        applyKrampusHealth(player);
+
         player.addPotionEffect(new PotionEffect(
                 PotionEffectType.SPEED,
                 Integer.MAX_VALUE, 1, true, false, false));
@@ -229,6 +231,22 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
 
         if (!team.hasEntry(player.getName())) {
             team.addEntry(player.getName());
+        }
+    }
+
+    private void applyKrampusHealth(Player player) {
+        var attribute = player.getAttribute(Attribute.MAX_HEALTH);
+        if (attribute == null) return;
+        attribute.setBaseValue(40.0);
+    }
+
+    private void removeKrampusHealth(Player player) {
+        var attribute = player.getAttribute(Attribute.MAX_HEALTH);
+        if (attribute == null) return;
+        attribute.setBaseValue(20.0);
+
+        if (player.getHealth() > 20.0) {
+            player.setHealth(20.0);
         }
     }
 
@@ -351,6 +369,9 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
     // --------------------------------------------------
 
     private void awaken(Player player) {
+        applyKrampusHealth(player);
+        player.setHealth(40.0);
+
         Bukkit.broadcastMessage("");
         Bukkit.broadcastMessage(ChatColor.AQUA + "❄ "
                 + ChatColor.BOLD + ChatColor.RED
@@ -414,6 +435,7 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
         UUID uuid = player.getUniqueId();
 
         krampusPlayers.remove(uuid);
+        removeKrampusHealth(player);
         hitCounts.remove(uuid);
         lastSneak.remove(uuid);
         chainedUntil.remove(uuid);
@@ -853,12 +875,10 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
         // PLAYER TRACKER COMPASS
         if (isTrackerCompass(event.getItem())) {
 
-            // Cancel every interaction with this compass.
             event.setCancelled(true);
             event.setUseItemInHand(Event.Result.DENY);
             event.setUseInteractedBlock(Event.Result.DENY);
 
-            // Only right-click opens the tracker menu.
             if (action == Action.RIGHT_CLICK_AIR
                     || action == Action.RIGHT_CLICK_BLOCK) {
                 openTrackerMenu(player);
@@ -948,7 +968,6 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
 
         int swingId = swingIds.merge(uuid, 1, Integer::sum);
 
-        // Wait one tick to see whether this swing successfully hit something.
         Bukkit.getScheduler().runTaskLater(this, () -> {
             if (!player.isOnline() || !isKrampus(player)) return;
 
@@ -999,27 +1018,28 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
 
         UUID uuid = attacker.getUniqueId();
 
-        // Mark this swing as a successful hit.
         hitSwingIds.put(uuid, swingIds.getOrDefault(uuid, 0));
 
-        // The first successful hit activates Auto-Crit.
-        // Later hits are critical until a swing misses.
         if (!autoCritActive.contains(uuid)) {
             autoCritActive.add(uuid);
-
             attacker.sendActionBar(
                     ChatColor.RED + "☠ AUTO-CRIT ACTIVATED!");
         } else {
-            // Simulates critical-hit bonus damage.
             event.setDamage(event.getDamage() * 1.5);
 
+            Location hitLocation = victim.getLocation().add(0, 1, 0);
             victim.getWorld().spawnParticle(
                     Particle.CRIT,
-                    victim.getLocation().add(0, 1, 0),
-                    12, 0.3, 0.4, 0.3, 0.1);
+                    hitLocation,
+                    18, 0.35, 0.45, 0.35, 0.12);
+
+            victim.getWorld().playSound(
+                    victim.getLocation(),
+                    Sound.ENTITY_PLAYER_ATTACK_CRIT,
+                    1.0f, 1.0f);
         }
 
-        // Blood Frost
+        // Blood Frost bonus damage remains separate.
         event.setDamage(event.getDamage() + 2.0);
 
         victim.addPotionEffect(new PotionEffect(
@@ -1243,47 +1263,54 @@ public final class KrampusAbilityPlugin extends org.bukkit.plugin.java.JavaPlugi
     }
 
     // --------------------------------------------------
-    // KRAMPUS'S ARRIVAL
+    // KRAMPUS'S ARRIVAL / BLINK
     // --------------------------------------------------
 
     private void activateArrival(Player player) {
         if (onCooldown(player, "Krampus's Arrival", 20)) return;
 
         Location start = player.getLocation();
+        org.bukkit.util.RayTraceResult trace = player.rayTraceBlocks(15.0);
 
-        Vector direction = start.getDirection()
-                .setY(0).normalize();
-
-        if (direction.lengthSquared() == 0) {
-            direction = new Vector(0, 0, 1);
+        if (trace == null || trace.getHitBlock() == null
+                || trace.getHitBlockFace() == null) {
+            player.sendMessage(ChatColor.RED
+                    + "No block found within 15 blocks of your crosshair.");
+            cooldowns.remove(
+                    player.getUniqueId() + ":Krampus's Arrival");
+            return;
         }
+
+        Vector hit = trace.getHitPosition();
+        Vector face = trace.getHitBlockFace().getDirection();
+
+        Location surface = new Location(
+                start.getWorld(),
+                hit.getX() + face.getX() * 0.8,
+                hit.getY() + face.getY() * 0.8,
+                hit.getZ() + face.getZ() * 0.8,
+                start.getYaw(), start.getPitch());
 
         Location destination = null;
 
-        for (int distance = 12; distance >= 2; distance--) {
-            Location candidate = start.clone()
-                    .add(direction.clone().multiply(distance));
+        for (int yOffset = 2; yOffset >= -3; yOffset--) {
+            Location candidate = surface.clone();
+            candidate.setY(Math.floor(hit.getY()) + yOffset);
 
-            candidate.setY(start.getY());
+            if (!candidate.getBlock().isPassable()) continue;
+            if (!candidate.clone().add(0, 1, 0).getBlock().isPassable()) continue;
+            if (!candidate.clone().subtract(0, 1, 0).getBlock()
+                    .getType().isSolid()) continue;
 
-            if (candidate.getBlock().isPassable()
-                    && candidate.clone().add(0, 1, 0)
-                    .getBlock().isPassable()
-                    && candidate.clone().subtract(0, 1, 0)
-                    .getBlock().getType().isSolid()) {
-
-                destination = candidate;
-                break;
-            }
+            destination = candidate;
+            break;
         }
 
         if (destination == null) {
             player.sendMessage(ChatColor.RED
-                    + "There is no safe space to teleport forward.");
-
+                    + "There is no safe standing spot beside that location.");
             cooldowns.remove(
                     player.getUniqueId() + ":Krampus's Arrival");
-
             return;
         }
 
